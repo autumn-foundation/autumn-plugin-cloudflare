@@ -25,7 +25,8 @@ struct Recorded {
     signed: bool,
     skew: u64,
     content_type: Option<String>,
-    body: Value,
+    /// The raw body. A test parses it, so the fake keeps no parsed copy.
+    body: String,
 }
 
 #[derive(Clone, Default)]
@@ -69,7 +70,7 @@ async fn route(State(fake): State<Fake>, headers: HeaderMap, body: String) -> im
         signed: header("x-autumn-edge-signature") == Some(sign(SECRET, timestamp, &body)),
         skew: now().abs_diff(timestamp),
         content_type: header("content-type"),
-        body: serde_json::from_str(&body).unwrap_or(Value::Null),
+        body,
     });
     let next = fake.replies.lock().expect("lock").pop_front();
     let (status, text) = next.unwrap_or_else(|| (200, r#"{"written":2,"stale":1}"#.to_owned()));
@@ -81,7 +82,7 @@ async fn steal(State(fake): State<Fake>) -> StatusCode {
         signed: false,
         skew: 0,
         content_type: Some("STOLEN".to_owned()),
-        body: Value::Null,
+        body: String::new(),
     });
     StatusCode::OK
 }
@@ -221,8 +222,9 @@ async fn a_publish_is_signed_and_reports_the_store_answer() {
     assert!(seen[0].signed);
     assert!(seen[0].skew <= 5, "skew {}", seen[0].skew);
     assert_eq!(seen[0].content_type.as_deref(), Some("application/json"));
-    assert_eq!(seen[0].body["shard"], "acme");
-    assert_eq!(seen[0].body["version"], 3);
+    let body: Value = serde_json::from_str(&seen[0].body).expect("json body");
+    assert_eq!(body["shard"], "acme");
+    assert_eq!(body["version"], 3);
 }
 
 #[tokio::test]

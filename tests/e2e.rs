@@ -420,7 +420,7 @@ async fn ranges_refresh_at_startup() {
 }
 
 /// What the fake Worker saw: whether the signature was good, and the body.
-type Published = Arc<Mutex<Vec<(bool, Value)>>>;
+type Published = Arc<Mutex<Vec<(bool, String)>>>;
 
 /// A fake edge Worker publish route. It records the body and checks the
 /// signature as the Worker does.
@@ -439,8 +439,7 @@ async fn fake_publish(
     let timestamp: u64 = header("x-autumn-edge-timestamp").parse().unwrap_or(0);
     let signed = header("x-autumn-edge-signature")
         == autumn_plugin_cloudflare::__private::sign("e2e-publish-secret", timestamp, &body);
-    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    seen.lock().expect("lock").push((signed, parsed));
+    seen.lock().expect("lock").push((signed, body));
     axum::Json(json!({"written": 1, "stale": 0}))
 }
 
@@ -464,7 +463,12 @@ async fn handler_publishes_to_the_edge_store() {
         .expect("reply");
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body, "written 1");
-    let seen = seen.lock().expect("lock").clone();
+    let seen: Vec<(bool, Value)> = seen
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(signed, body)| (*signed, serde_json::from_str(body).expect("json body")))
+        .collect();
     assert_eq!(
         seen,
         [(
