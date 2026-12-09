@@ -43,6 +43,8 @@ async fn main() {
   ID, country, scheme, and Worker zone.
 - **Cache tags and purge.** `CacheTags` adds a `Cache-Tag` header.
   `CloudflareCache` purges URLs, tags, prefixes, hosts, or everything.
+- **Edge publish.** `EdgePublisher` writes data to an Autumn edge
+  Worker's store, one Durable Object per tenant.
 
 Autumn core already has Turnstile, R2 storage, and Cloudflare DNS-01.
 This plugin does not repeat them.
@@ -95,6 +97,7 @@ new major version of one of these crates changes this API.
 | `refresh_ranges(Duration)` | off | Get the ranges from the range API at startup and at each interval. If the interval is less than 60 seconds, the plugin uses 60 seconds. |
 | `ranges_url(url)` | `https://api.cloudflare.com/client/v4/ips` | The range API URL. It must use `https`. Only a loopback host can use `http`. |
 | `cache(CloudflareCache)` | none | Put a purge client in the app state. Handlers can then extract `CloudflareCache`. |
+| `publisher(EdgePublisher)` | none | Put an edge publisher in the app state. Handlers can then extract `EdgePublisher`. |
 
 ### Shared secret
 
@@ -247,6 +250,42 @@ async fn publish(cache: CloudflareCache, Path(id): Path<u32>) -> StatusCode {
   the item.
 - **Security.** The API base URL must use `https`. `Debug` output never
   shows the token.
+
+## Edge publish
+
+`autumn edge bundle --store durable-object` makes a Cloudflare Worker
+that serves Autumn edge routes from one SQLite-backed Durable Object per
+tenant (Autumn ADR-0058). The capsule only reads. The origin writes with
+`EdgePublisher`:
+
+```rust,no_run
+use autumn_plugin_cloudflare::{EdgeEntry, EdgePublisher, PublishSecret};
+
+async fn publish() -> Result<(), autumn_plugin_cloudflare::PublishError> {
+    let publisher = EdgePublisher::new(
+        "https://my-app-edge.example.workers.dev",
+        PublishSecret::new(std::env::var("EDGE_SECRET").unwrap_or_default())?,
+    )?;
+    publisher
+        .publish("acme", 42, [EdgeEntry::put("greeting", "hello"), EdgeEntry::delete("old")])
+        .await?;
+    Ok(())
+}
+```
+
+- The secret is the Worker's `EDGE_PUBLISH_SECRET`, 16 bytes or more.
+  `EdgePublisher::from_env` reads `AUTUMN_EDGE_PUBLISH_URL` and
+  `AUTUMN_EDGE_PUBLISH_SECRET`.
+- The shard is the tenant id: `[a-z0-9_-]`, 128 bytes or less. Use
+  `default` for a Worker made with `--shard single`.
+- The store writes a publish all or nothing. It skips an entry whose key
+  has a newer version. It writes an equal version again.
+- The client signs each attempt: HMAC-SHA256 of `<timestamp>.<body>`. It
+  sends a publish again after a `503` or a transport error, three times
+  at most by default (`attempts`). It does not follow a redirect.
+- A publish has 1,000 entries or less, keys of 512 bytes or less, and a
+  version of 2^53 - 1 or less. The client refuses bad input before it
+  sends a request.
 
 ## Example
 

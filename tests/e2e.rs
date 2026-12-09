@@ -418,3 +418,66 @@ async fn ranges_refresh_at_startup() {
     assert!(found.is_ok(), "refresh did not run. Log:\n{}", app.log());
     assert!(fake.ip_hits.load(Ordering::SeqCst) >= 1);
 }
+
+/// What the fake Worker saw: whether the signature was good, and the body.
+type Published = Arc<Mutex<Vec<(bool, String)>>>;
+
+/// A fake edge Worker publish route. It records the body and checks the
+/// signature as the Worker does.
+async fn fake_publish(
+    State(seen): State<Published>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::Json<Value> {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let timestamp: u64 = header("x-autumn-edge-timestamp").parse().unwrap_or(0);
+    let signed = header("x-autumn-edge-signature")
+        == autumn_plugin_cloudflare::__private::sign("e2e-publish-secret", timestamp, &body);
+    seen.lock().expect("lock").push((signed, body));
+    axum::Json(json!({"written": 1, "stale": 0}))
+}
+
+#[tokio::test]
+async fn handler_publishes_to_the_edge_store() {
+    let seen: Published = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::new()
+        .route("/__autumn/edge/publish", post(fake_publish))
+        .with_state(Arc::clone(&seen));
+    let addr = common::serve(router).await;
+    let app = spawn(&[
+        ("AUTUMN_EDGE_PUBLISH_URL", format!("http://{addr}")),
+        (
+            "AUTUMN_EDGE_PUBLISH_SECRET",
+            "e2e-publish-secret".to_owned(),
+        ),
+    ]);
+    ready(&app, &[]).await;
+    let reply = send(&app, "POST", "/publish/acme", &[])
+        .await
+        .expect("reply");
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body, "written 1");
+    let seen: Vec<(bool, Value)> = seen
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|(signed, body)| (*signed, serde_json::from_str(body).expect("json body")))
+        .collect();
+    assert_eq!(
+        seen,
+        [(
+            true,
+            json!({
+                "shard": "acme",
+                "version": 1,
+                "entries": [{"key": "greeting", "value_b64": "aGVsbG8gZnJvbSBhY21l"}],
+            })
+        )]
+    );
+}
