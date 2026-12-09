@@ -11,6 +11,7 @@ use autumn_web::plugin_contract::PluginContract;
 use http::HeaderName;
 
 use crate::layer::{CloudflareLayer, Secret, Settings};
+use crate::publish::EdgePublisher;
 use crate::purge::CloudflareCache;
 use crate::ranges::{CloudflareRanges, IpRange};
 use crate::refresh::spawn_refresh;
@@ -69,6 +70,7 @@ pub struct CloudflarePlugin {
     refresh: Option<Duration>,
     ranges_url: String,
     cache: Option<CloudflareCache>,
+    publisher: Option<EdgePublisher>,
 }
 
 impl Clone for CloudflarePlugin {
@@ -82,6 +84,7 @@ impl Clone for CloudflarePlugin {
             refresh: self.refresh,
             ranges_url: self.ranges_url.clone(),
             cache: self.cache.clone(),
+            publisher: self.publisher.clone(),
         }
     }
 }
@@ -97,6 +100,7 @@ impl fmt::Debug for CloudflarePlugin {
             .field("refresh", &self.refresh)
             .field("ranges_url", &self.ranges_url)
             .field("cache", &self.cache)
+            .field("publisher", &self.publisher)
             .finish()
     }
 }
@@ -121,6 +125,7 @@ impl CloudflarePlugin {
             refresh: None,
             ranges_url: DEFAULT_RANGES_URL.to_owned(),
             cache: None,
+            publisher: None,
         }
     }
 
@@ -202,6 +207,14 @@ impl CloudflarePlugin {
         self
     }
 
+    /// Puts an edge publisher in the app state. Handlers can then use
+    /// [`EdgePublisher`] as an extractor.
+    #[must_use]
+    pub fn publisher(mut self, publisher: EdgePublisher) -> Self {
+        self.publisher = Some(publisher);
+        self
+    }
+
     /// Makes the Tower layer for these options. Each call makes a new
     /// layer with its own range list. This layer does not refresh its
     /// ranges.
@@ -232,6 +245,9 @@ impl Plugin for CloudflarePlugin {
         let mut app = app.layer(layer.clone());
         if let Some(cache) = self.cache {
             app = app.state_initializer(move |state| state.insert_extension(cache));
+        }
+        if let Some(publisher) = self.publisher {
+            app = app.state_initializer(move |state| state.insert_extension(publisher));
         }
         if let Some(interval) = self.refresh {
             let task = Arc::new(Mutex::new(None));

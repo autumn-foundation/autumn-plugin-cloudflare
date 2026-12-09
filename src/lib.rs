@@ -31,7 +31,8 @@
 //!   `403 Forbidden`.
 //!
 //! [`CacheTags`] adds a `Cache-Tag` header. [`CloudflareCache`] purges
-//! the Cloudflare cache. See the
+//! the Cloudflare cache. [`EdgePublisher`] publishes data to an Autumn
+//! edge Worker's per-tenant store. See the
 //! [design record](https://github.com/autumn-foundation/autumn-plugin-cloudflare/blob/main/docs/adr/0001-identity-layer.md).
 
 mod cache_tags;
@@ -39,6 +40,7 @@ mod core;
 mod headers;
 mod layer;
 mod plugin;
+mod publish;
 mod purge;
 mod ranges;
 mod refresh;
@@ -48,6 +50,11 @@ pub use cache_tags::{CacheTagError, CacheTags};
 pub use http::HeaderName;
 pub use layer::{CloudflareLayer, CloudflareService};
 pub use plugin::{CloudflarePlugin, PeerSource};
+pub use publish::{
+    EdgeEntry, EdgePublisher, PUBLISH_MAX_BODY_BYTES, PUBLISH_MAX_ENTRIES, PUBLISH_MAX_KEY_BYTES,
+    PUBLISH_MAX_SHARD_BYTES, PUBLISH_MAX_VERSION, PUBLISH_PATH, PUBLISH_SIGNATURE_HEADER,
+    PUBLISH_TIMESTAMP_HEADER, PublishError, PublishReport, PublishSecret,
+};
 pub use purge::{ApiMessage, ApiToken, CloudflareCache, PurgeError, PurgeReport};
 pub use ranges::{CloudflareRanges, IpRange, RangeError};
 pub use request::CloudflareRequest;
@@ -64,6 +71,7 @@ pub mod __private {
         prefix_match_v4, prefix_match_v6, range_is_safe, tags_header_len, valid_tag,
     };
     pub use crate::headers::{header_ip, strip_cloudflare_headers, visitor_scheme};
+    pub use crate::publish::{publish_body, publisher_from_lookup, sign, valid_shard};
     pub use crate::purge::cache_from_lookup;
     pub use crate::refresh::{refresh_once, secure_url, spawn_refresh};
 }

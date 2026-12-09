@@ -51,7 +51,15 @@ fn all_options_build() {
             .require_header(http::HeaderName::from_static("x-origin-auth"), "s")
             .refresh_ranges(Duration::from_hours(1))
             .ranges_url("https://api.cloudflare.com/client/v4/ips")
-            .cache(cache),
+            .cache(cache)
+            .publisher(
+                autumn_plugin_cloudflare::EdgePublisher::new(
+                    "https://edge.example.workers.dev",
+                    autumn_plugin_cloudflare::PublishSecret::new("0123456789abcdef")
+                        .expect("secret"),
+                )
+                .expect("publisher"),
+            ),
     );
     assert_eq!(layer_count(&app), 1);
 }

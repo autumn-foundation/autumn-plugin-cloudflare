@@ -15,11 +15,14 @@
 //!   ranges from this URL.
 //! - `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_API_TOKEN`, and
 //!   `CLOUDFLARE_API_BASE`: turn on `POST /purge/{tag}`.
+//! - `AUTUMN_EDGE_PUBLISH_URL` and `AUTUMN_EDGE_PUBLISH_SECRET`: turn on
+//!   `POST /publish/{tenant}`.
 
 use std::time::Duration;
 
 use autumn_plugin_cloudflare::{
-    CacheTags, CloudflareCache, CloudflarePlugin, CloudflareRanges, CloudflareRequest,
+    CacheTags, CloudflareCache, CloudflarePlugin, CloudflareRanges, CloudflareRequest, EdgeEntry,
+    EdgePublisher,
 };
 use autumn_web::extract::ClientAddr;
 use autumn_web::prelude::*;
@@ -60,6 +63,17 @@ async fn purge(cache: CloudflareCache, Path(tag): Path<String>) -> (StatusCode, 
     }
 }
 
+/// Publishes a greeting to one tenant's edge store. A real app must
+/// protect this route.
+#[post("/publish/{tenant}")]
+async fn publish(publisher: EdgePublisher, Path(tenant): Path<String>) -> (StatusCode, String) {
+    let entries = [EdgeEntry::put("greeting", format!("hello from {tenant}"))];
+    match publisher.publish(&tenant, 1, entries).await {
+        Ok(report) => (StatusCode::OK, format!("written {}", report.written)),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
 fn plugin() -> CloudflarePlugin {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let mut plugin = CloudflarePlugin::new();
@@ -87,6 +101,9 @@ fn plugin() -> CloudflarePlugin {
         }
         plugin = plugin.cache(cache);
     }
+    if env("AUTUMN_EDGE_PUBLISH_URL").is_some() {
+        plugin = plugin.publisher(EdgePublisher::from_env().expect("valid edge publish variables"));
+    }
     plugin
 }
 
@@ -95,7 +112,7 @@ async fn main() {
     Box::pin(
         autumn_web::app()
             .plugin(plugin())
-            .routes(routes![whoami, post, purge])
+            .routes(routes![whoami, post, purge, publish])
             .run(),
     )
     .await;
