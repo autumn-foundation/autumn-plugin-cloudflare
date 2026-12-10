@@ -287,6 +287,39 @@ async fn publish() -> Result<(), autumn_plugin_cloudflare::PublishError> {
   version of 2^53 - 1 or less. The client refuses bad input before it
   sends a request.
 
+### Edge sign-in
+
+With `autumn edge bundle --identity session`, the Worker gives
+`needs(identity)` routes the claims of the request's session. It reads a
+session record from the tenant's store. `EdgeSessionStore` wraps the app's
+session store and keeps those records current:
+
+```rust,no_run
+use autumn_plugin_cloudflare::{EdgePublisher, EdgeSessionStore};
+use autumn_web::session::MemoryStore;
+
+fn app() -> Result<autumn_web::app::AppBuilder, autumn_plugin_cloudflare::PublishError> {
+    let store = EdgeSessionStore::new(MemoryStore::new(), EdgePublisher::from_env()?)
+        .tenant_key("tenant_id") // tenancy.session_key
+        .roles_key("roles");     // a comma-separated list
+    Ok(autumn_web::app().with_session_store(store))
+}
+```
+
+- A save of a session with a user (`user_key`, default `user_id`)
+  publishes `session:<hex SHA-256 of the id>` with the user id, the roles
+  and `expires_at` (`ttl`, default 24 hours). No other session data goes
+  to the edge. If that publish fails, the store logs it and saves the
+  session: the edge then sends the session's requests to the origin.
+- Sign-out publishes a tombstone first: a destroy, a rotation of the id,
+  or a save that removes the user. If the tombstone fails, the store keeps
+  the session and returns an error, so Autumn answers `503` and the user
+  can try again. The origin and the edge do not disagree.
+- The session layer runs outside tenancy, so the tenant comes from the
+  session data. A session with no valid tenant id is not published.
+  Without `tenant_key`, records go to the `default` shard of a
+  `--shard single` Worker.
+
 ## Example
 
 `examples/hello.rs` is a full app. To try it on your computer, make
