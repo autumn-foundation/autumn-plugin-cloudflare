@@ -24,6 +24,7 @@ behind Cloudflare. Design: one Tower layer
 | `src/cache_tags.rs` | `CacheTags` response part. |
 | `src/purge.rs` | `CloudflareCache` purge client, `ApiToken`, `PurgeError`. |
 | `src/publish.rs` | `EdgePublisher`: signed publish to an Autumn edge Worker store (ADR 0002). |
+| `src/sessions.rs` | `EdgeSessionStore`: publishes session records for edge identity (ADR 0003). |
 | `verification/core.rs` | Verus model and proofs of the pure core. |
 | `verification/verify.sh` | Runs the proofs. |
 | `tests/` | Unit, property, layer, purge, refresh, plugin, and end-to-end tests. |

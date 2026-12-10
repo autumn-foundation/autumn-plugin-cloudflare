@@ -32,7 +32,8 @@
 //!
 //! [`CacheTags`] adds a `Cache-Tag` header. [`CloudflareCache`] purges
 //! the Cloudflare cache. [`EdgePublisher`] publishes data to an Autumn
-//! edge Worker's per-tenant store. See the
+//! edge Worker's per-tenant store, and [`EdgeSessionStore`] publishes
+//! session records for edge sign-in. See the
 //! [design record](https://github.com/autumn-foundation/autumn-plugin-cloudflare/blob/main/docs/adr/0001-identity-layer.md).
 
 mod cache_tags;
@@ -45,6 +46,7 @@ mod purge;
 mod ranges;
 mod refresh;
 mod request;
+mod sessions;
 
 pub use cache_tags::{CacheTagError, CacheTags};
 pub use http::HeaderName;
@@ -58,6 +60,7 @@ pub use publish::{
 pub use purge::{ApiMessage, ApiToken, CloudflareCache, PurgeError, PurgeReport};
 pub use ranges::{CloudflareRanges, IpRange, RangeError};
 pub use request::CloudflareRequest;
+pub use sessions::{EdgeSessionStore, SESSION_KEY_PREFIX, session_key};
 
 /// Internal items for the tests of this crate.
 ///
