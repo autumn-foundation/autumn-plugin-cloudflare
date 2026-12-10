@@ -162,7 +162,7 @@ async fn an_anonymous_session_publishes_nothing() {
         .await
         .expect("save");
     store.destroy(SID).await.expect("destroy");
-    assert!(fake.seen().is_empty());
+    assert_eq!(fake.seen(), Vec::new());
 }
 
 #[tokio::test]
@@ -218,7 +218,7 @@ async fn a_failed_record_publish_still_signs_in() {
     let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
     store.save(SID, signed_in.clone()).await.expect("save");
     assert_eq!(inner.load(SID).await.expect("load"), Some(signed_in));
-    assert!(fake.seen().is_empty());
+    assert_eq!(fake.seen(), Vec::new());
 }
 
 #[tokio::test]
@@ -232,7 +232,7 @@ async fn a_session_without_a_valid_tenant_is_not_published() {
         store.save(SID, session).await.expect("save");
     }
     store.destroy(SID).await.expect("destroy");
-    assert!(fake.seen().is_empty());
+    assert_eq!(fake.seen(), Vec::new());
 }
 
 #[tokio::test]
