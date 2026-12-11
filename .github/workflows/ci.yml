@@ -48,6 +48,7 @@ jobs:
         run: cargo xtask msrv
 
   verus:
+    name: Verus proofs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
