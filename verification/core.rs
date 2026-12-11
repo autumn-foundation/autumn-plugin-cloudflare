@@ -3,7 +3,7 @@
 //! Each `exec` function here has the same logic as its runtime twin.
 //! Tests in `tests/spec_conformance.rs` check that the twins agree.
 //!
-//! Run: `verification/verify.sh`.
+//! Run: `cargo xtask verus`.
 
 use vstd::prelude::*;
 

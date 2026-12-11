@@ -11,6 +11,10 @@ keywords = ["autumn", "cloudflare", "cdn", "proxy", "plugin"]
 categories = ["web-programming::http-server"]
 exclude = ["verification/", ".github/", ".githooks/", "CLAUDE.md", ".gitignore"]
 
+[workspace]
+# The xtask crate is the task runner. It is not published.
+members = [".", "xtask"]
+
 [dependencies]
 autumn-web = { version = "0.11", default-features = false, features = ["http-client"] }
 axum = { version = "0.8", default-features = false }
