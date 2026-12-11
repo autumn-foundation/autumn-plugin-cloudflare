@@ -26,7 +26,7 @@ behind Cloudflare. Design: one Tower layer
 | `src/publish.rs` | `EdgePublisher`: signed publish to an Autumn edge Worker store (ADR 0002). |
 | `src/sessions.rs` | `EdgeSessionStore`: publishes session records for edge identity (ADR 0003). |
 | `verification/core.rs` | Verus model and proofs of the pure core. |
-| `verification/verify.sh` | Runs the proofs. |
+| `cargo xtask verus` | Builds the pinned Verus and runs the proofs. |
 | `tests/` | Unit, property, layer, purge, refresh, plugin, and end-to-end tests. |
 | `examples/hello.rs` | Full app. The end-to-end tests run it. |
 
@@ -37,7 +37,7 @@ behind Cloudflare. Design: one Tower layer
 - Process: SPEC, PROOF, RED, GREEN, REFACTOR. Write a test for each behavior.
 - To change a function in `src/core.rs`:
   1. Change the twin in `verification/core.rs`.
-  2. Run `verification/verify.sh`.
+  2. Run `cargo xtask verus`.
   3. Update `tests/spec_conformance.rs`.
 - Before a commit, run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`,
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`, and `cargo test`.
@@ -67,3 +67,7 @@ behind Cloudflare. Design: one Tower layer
   a redirect.
 - Autumn checks the `Host` header. End-to-end tests set
   `AUTUMN_SECURITY__TRUSTED_HOSTS__HOSTS`.
+
+## Tasks
+
+CI runs each gate through `cargo xtask <task>` (`xtask/src/repo.rs`). `cargo xtask list` shows the commands. `cargo xtask ci` runs all CI tasks in order. A new CI step is a task plus one `run: cargo xtask <task>` line. Do not put logic in the YAML.
