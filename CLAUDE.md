@@ -65,6 +65,10 @@ behind Cloudflare. Design: one Tower layer
 - Outbound calls use `autumn_web::http::Client` with `no_retry()` and
   `no_redirect()`. A purge is not sent twice, and the token never follows
   a redirect.
+- `autumn-web` after 0.12 has `SessionStore::revoke_digests`, with a default
+  that does nothing. The upgrade must implement it for `EdgeSessionStore` and
+  call the inherent `revoke_digests`. The compiler does not report a missing
+  implementation, and revoked sessions then stay live at the edge.
 - Autumn checks the `Host` header. End-to-end tests set
   `AUTUMN_SECURITY__TRUSTED_HOSTS__HOSTS`.
 

@@ -251,3 +251,168 @@ async fn without_a_tenant_key_the_shard_is_default() {
         serde_json::json!([])
     );
 }
+
+/// The digest that session tracking stores for `id`: the edge key without
+/// its prefix.
+fn digest(id: &str) -> String {
+    session_key(id)
+        .strip_prefix(SESSION_KEY_PREFIX)
+        .expect("prefix")
+        .to_owned()
+}
+
+fn versions(fake: &Fake) -> Vec<u64> {
+    fake.bodies
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|body| {
+            let body: Value = serde_json::from_str(body).expect("json body");
+            body["version"].as_u64().expect("version")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_revocation_removes_each_record_from_its_own_shard() {
+    let (fake, store, _) = setup().await;
+    for (id, tenant) in [("s1", "acme"), ("s2", "beta"), ("s3", "acme")] {
+        store
+            .save(id, data(&[("user_id", "u"), ("tenant_id", tenant)]))
+            .await
+            .expect("save");
+    }
+    store
+        .revoke_digests(&[digest("s1"), digest("s2")])
+        .await
+        .expect("revoke");
+
+    let seen = fake.seen();
+    assert_eq!(
+        seen[3..],
+        [
+            ("acme".to_owned(), session_key("s1"), None),
+            ("beta".to_owned(), session_key("s2"), None),
+        ]
+    );
+    let versions = versions(&fake);
+    assert!(versions[3] > versions[0], "a tombstone wins: {versions:?}");
+    assert!(versions[4] > versions[1], "a tombstone wins: {versions:?}");
+}
+
+/// The revoked device can still save its session at the origin, on a route
+/// that does not check the tracked row. That must not publish it again.
+#[tokio::test]
+async fn a_revoked_session_is_not_published_again() {
+    let (fake, store, inner) = setup().await;
+    let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
+    store.save(SID, signed_in.clone()).await.expect("save");
+    store.revoke_digests(&[digest(SID)]).await.expect("revoke");
+    assert_eq!(fake.seen().len(), 2);
+
+    store.save(SID, signed_in.clone()).await.expect("save");
+    store.save(SID, signed_in.clone()).await.expect("save");
+    assert_eq!(fake.seen().len(), 2, "no record after the tombstone");
+    assert_eq!(
+        inner.load(SID).await.expect("load"),
+        Some(signed_in),
+        "the origin still decides about its own session"
+    );
+}
+
+#[tokio::test]
+async fn a_revocation_covers_a_session_that_changed_tenant() {
+    let (fake, store, _) = setup().await;
+    for tenant in ["acme", "beta"] {
+        store
+            .save(SID, data(&[("user_id", "u"), ("tenant_id", tenant)]))
+            .await
+            .expect("save");
+    }
+    store.revoke_digests(&[digest(SID)]).await.expect("revoke");
+    let shards: Vec<_> = fake.seen()[2..].iter().map(|t| t.0.clone()).collect();
+    assert_eq!(shards, ["acme", "beta"]);
+}
+
+#[tokio::test]
+async fn sign_out_covers_a_session_that_changed_tenant() {
+    let (fake, store, _) = setup().await;
+    for tenant in ["acme", "beta"] {
+        store
+            .save(SID, data(&[("user_id", "u"), ("tenant_id", tenant)]))
+            .await
+            .expect("save");
+    }
+    store.destroy(SID).await.expect("destroy");
+    let shards: Vec<_> = fake.seen()[2..].iter().map(|t| t.0.clone()).collect();
+    assert_eq!(shards, ["acme", "beta"]);
+}
+
+#[tokio::test]
+async fn a_failed_revocation_is_an_error_and_can_run_again() {
+    let (fake, store, _) = setup().await;
+    let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
+    store.save(SID, signed_in).await.expect("save");
+    fake.down.store(true, Ordering::SeqCst);
+    assert!(store.revoke_digests(&[digest(SID)]).await.is_err());
+
+    fake.down.store(false, Ordering::SeqCst);
+    store.revoke_digests(&[digest(SID)]).await.expect("revoke");
+    assert_eq!(fake.seen()[1].2, None);
+}
+
+#[tokio::test]
+async fn a_revocation_without_a_tenant_key_uses_the_default_shard() {
+    let (fake, publisher) = fake_publisher().await;
+    let single = EdgeSessionStore::new(MemoryStore::new(), publisher);
+    single
+        .save(SID, data(&[("user_id", "u")]))
+        .await
+        .expect("save");
+    single.revoke_digests(&[digest(SID)]).await.expect("revoke");
+    assert_eq!(
+        fake.seen()[1],
+        ("default".to_owned(), session_key(SID), None)
+    );
+}
+
+#[tokio::test]
+async fn a_revocation_splits_a_large_list() {
+    let (fake, publisher) = fake_publisher().await;
+    let single = EdgeSessionStore::new(MemoryStore::new(), publisher);
+    let digests: Vec<String> = (0..1001).map(|n| digest(&n.to_string())).collect();
+    single.revoke_digests(&digests).await.expect("revoke");
+    assert_eq!(fake.bodies.lock().expect("lock").len(), 2);
+    assert_eq!(fake.seen().len(), 1001);
+}
+
+#[tokio::test]
+async fn a_revocation_refuses_a_text_that_is_not_a_digest() {
+    let (fake, store, _) = setup().await;
+    for bad in [SID.to_owned(), String::new(), digest(SID).to_uppercase()] {
+        assert!(store.revoke_digests(&[bad]).await.is_err());
+    }
+    store
+        .revoke_digests::<String>(&[])
+        .await
+        .expect("empty list");
+    assert_eq!(fake.seen(), Vec::new());
+}
+
+/// A client controls the cookie, so it can send any id when the app does
+/// not sign cookies. It must not reach the store's own keys.
+#[tokio::test]
+async fn a_client_cannot_reach_the_stores_own_keys() {
+    let (fake, store, inner) = setup().await;
+    let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
+    store.save(SID, signed_in.clone()).await.expect("save");
+    store.revoke_digests(&[digest(SID)]).await.expect("revoke");
+
+    let mark = format!("autumn-edge-revoked:{}", digest(SID));
+    assert!(inner.load(&mark).await.expect("load").is_some());
+    assert_eq!(store.load(&mark).await.expect("load"), None);
+    assert!(store.save(&mark, HashMap::new()).await.is_err());
+    store.destroy(&mark).await.expect("destroy");
+    store.save(SID, signed_in).await.expect("save");
+    assert_eq!(fake.seen().len(), 2, "the mark is still there");
+}

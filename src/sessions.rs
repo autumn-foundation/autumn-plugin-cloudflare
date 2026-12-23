@@ -5,12 +5,12 @@
 //! Durable Object. This store wraps the app's session store and keeps those
 //! records current (Autumn ADR-0058, plugin ADR 0003).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use autumn_web::session::{SessionStore, SessionStoreError};
 
-use crate::publish::{EdgeEntry, EdgePublisher, valid_shard};
+use crate::publish::{EdgeEntry, EdgePublisher, PUBLISH_MAX_ENTRIES, valid_shard};
 
 /// The key prefix of a session record. Same as the JS host's
 /// `SESSION_KEY_PREFIX`.
@@ -19,13 +19,44 @@ pub const SESSION_KEY_PREFIX: &str = "session:";
 /// The shard of an app with no tenants: `--shard single`.
 const SINGLE_SHARD: &str = "default";
 
+/// The start of each key that this store keeps for itself in the inner
+/// store. A session id never starts with it: Autumn makes ids as UUIDs.
+const RESERVED_PREFIX: &str = "autumn-edge-";
+
+/// The time limit for the tombstones of one revocation. A caller can hold a
+/// database transaction open during this time.
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The inner-store key of the shards that hold the record of a session.
+fn shards_key(digest: &str) -> String {
+    format!("{RESERVED_PREFIX}shards:{digest}")
+}
+
+/// The inner-store key that marks a session as revoked.
+fn revoked_key(digest: &str) -> String {
+    format!("{RESERVED_PREFIX}revoked:{digest}")
+}
+
+fn digest(id: &str) -> String {
+    autumn_web::sigv4::sha256_hex(id.as_bytes())
+}
+
+/// Whether `text` is a lowercase hex SHA-256.
+fn is_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// The store key of a session id: `session:<hex SHA-256 of the id>`.
 #[must_use]
 pub fn session_key(id: &str) -> String {
-    format!(
-        "{SESSION_KEY_PREFIX}{}",
-        autumn_web::sigv4::sha256_hex(id.as_bytes())
-    )
+    digest_key(&digest(id))
+}
+
+fn digest_key(digest: &str) -> String {
+    format!("{SESSION_KEY_PREFIX}{digest}")
 }
 
 /// A session store that publishes each signed-in session to the edge.
@@ -38,6 +69,9 @@ pub fn session_key(id: &str) -> String {
 ///   tombstone fails, the store returns an error and keeps the session, so
 ///   the origin and the edge agree. Autumn answers that request with 503.
 /// - A rotation destroys the old id, so its record is removed too.
+/// - A revocation by the app, for example "sign out everywhere else",
+///   deletes a row and not the session. The store does not see it. Pass the
+///   digests to [`revoke_digests`](Self::revoke_digests).
 ///
 /// The session layer runs outside tenancy, so the store reads the tenant
 /// from the session data (`tenancy.session_key`). Without
@@ -176,14 +210,178 @@ impl<S: SessionStore> EdgeSessionStore<S> {
         if self.user(previous).is_none() {
             return Ok(());
         }
-        let Some(shard) = self.shard(previous) else {
+        let digest = digest(id);
+        let mut shards = self.published_shards(&digest).await?;
+        shards.extend(self.shard(previous).map(str::to_owned));
+        for shard in shards {
+            self.publish_tombstones(&shard, version(now), std::slice::from_ref(&digest))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn publish_tombstones(
+        &self,
+        shard: &str,
+        version: u64,
+        digests: &[String],
+    ) -> Result<(), SessionStoreError> {
+        for batch in digests.chunks(PUBLISH_MAX_ENTRIES) {
+            let entries = batch.iter().map(|d| EdgeEntry::delete(digest_key(d)));
+            self.publisher
+                .publish(shard, version, entries)
+                .await
+                .map_err(|error| SessionStoreError::backend("edge session tombstone", error))?;
+        }
+        Ok(())
+    }
+
+    /// The shards that can hold the record of a session. With no tenant key
+    /// there is one shard, and the store keeps no list.
+    async fn published_shards(&self, digest: &str) -> Result<BTreeSet<String>, SessionStoreError> {
+        if self.tenant_key.is_none() {
+            return Ok(BTreeSet::from([SINGLE_SHARD.to_owned()]));
+        }
+        let list = self.inner.load(&shards_key(digest)).await?;
+        Ok(list
+            .as_ref()
+            .and_then(|data| data.get("shards"))
+            .map(|shards| {
+                shards
+                    .split(',')
+                    .filter(|shard| valid_shard(shard))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Adds `shard` to the list of the session. Each call also makes the list
+    /// live as long as the session in a store with a time limit.
+    async fn remember_shard(&self, digest: &str, shard: &str) -> Result<(), SessionStoreError> {
+        if self.tenant_key.is_none() {
             return Ok(());
-        };
-        self.publisher
-            .publish(shard, version(now), [EdgeEntry::delete(session_key(id))])
+        }
+        let mut shards = self.published_shards(digest).await?;
+        shards.insert(shard.to_owned());
+        let list = shards.into_iter().collect::<Vec<_>>().join(",");
+        self.inner
+            .save(
+                &shards_key(digest),
+                HashMap::from([("shards".to_owned(), list)]),
+            )
             .await
-            .map(|_| ())
-            .map_err(|error| SessionStoreError::backend("edge session tombstone", error))
+    }
+
+    async fn mark_revoked(&self, digest: &str) -> Result<(), SessionStoreError> {
+        self.inner
+            .save(
+                &revoked_key(digest),
+                HashMap::from([("revoked".to_owned(), "1".to_owned())]),
+            )
+            .await
+    }
+
+    /// Publishes the record of a session. Returns `false` for a revoked one.
+    ///
+    /// `now` must be from before this call. The order is important: a
+    /// revocation writes its mark, then reads the shard list, then takes its
+    /// version. So it either stops this publish, or it finds the shard and has
+    /// a later version.
+    async fn publish_record(
+        &self,
+        id: &str,
+        shard: &str,
+        record: Vec<u8>,
+        now: Duration,
+    ) -> Result<bool, SessionStoreError> {
+        let digest = digest(id);
+        self.remember_shard(&digest, shard).await?;
+        if self.inner.load(&revoked_key(&digest)).await?.is_some() {
+            // Keep the mark for as long as the session is in use.
+            self.mark_revoked(&digest).await?;
+            return Ok(false);
+        }
+        self.publisher
+            .publish(
+                shard,
+                version(now),
+                [EdgeEntry::put(digest_key(&digest), record)],
+            )
+            .await
+            .map(|_| true)
+            .map_err(|error| SessionStoreError::backend("edge session record", error))
+    }
+
+    /// Removes the edge records of the sessions that the app revoked, and
+    /// never publishes them again.
+    ///
+    /// Each digest is the lowercase hex SHA-256 of a session id. That is the
+    /// `token_digest` column of the sessions table from `autumn generate auth`.
+    /// The store finds each tenant's shard itself.
+    ///
+    /// Call it in the transaction that deletes the rows, after the delete. On
+    /// an error, roll back: the edge can still hold a record, and the user can
+    /// try again. The call stops after 10 seconds.
+    ///
+    /// The mark that stops a new publish is in the inner store. It lives as
+    /// long as a session there.
+    ///
+    /// ```rust,no_run
+    /// # use autumn_plugin_cloudflare::EdgeSessionStore;
+    /// # use autumn_web::session::{MemoryStore, SessionStoreError};
+    /// # async fn run(
+    /// #     store: EdgeSessionStore<MemoryStore>,
+    /// #     deleted: Vec<String>,
+    /// # ) -> Result<(), SessionStoreError> {
+    /// store.revoke_digests(&deleted).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a text that is not a digest, when the inner store
+    /// fails, or when the edge store does not take a tombstone.
+    pub async fn revoke_digests<D>(&self, digests: &[D]) -> Result<(), SessionStoreError>
+    where
+        D: AsRef<str> + Sync,
+    {
+        if digests.iter().any(|digest| !is_digest(digest.as_ref())) {
+            return Err(SessionStoreError::backend(
+                "edge session revocation",
+                "a digest must be the lowercase hex SHA-256 of a session id",
+            ));
+        }
+        tokio::time::timeout(REVOKE_TIMEOUT, self.revoke(digests))
+            .await
+            .unwrap_or_else(|_| {
+                Err(SessionStoreError::backend(
+                    "edge session revocation",
+                    "timed out",
+                ))
+            })
+    }
+
+    async fn revoke<D>(&self, digests: &[D]) -> Result<(), SessionStoreError>
+    where
+        D: AsRef<str> + Sync,
+    {
+        let mut by_shard: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for digest in digests {
+            let digest = digest.as_ref();
+            self.mark_revoked(digest).await?;
+            for shard in self.published_shards(digest).await? {
+                by_shard.entry(shard).or_default().push(digest.to_owned());
+            }
+        }
+        // One more than now: an equal version would let a save from the same
+        // millisecond write the record again.
+        let version = version(now()).saturating_add(1);
+        for (shard, digests) in by_shard {
+            self.publish_tombstones(&shard, version, &digests).await?;
+        }
+        Ok(())
     }
 }
 
@@ -200,10 +398,20 @@ fn now() -> Duration {
 
 impl<S: SessionStore> SessionStore for EdgeSessionStore<S> {
     async fn load(&self, id: &str) -> Result<Option<HashMap<String, String>>, SessionStoreError> {
+        // A client must not read or change this store's own keys.
+        if id.starts_with(RESERVED_PREFIX) {
+            return Ok(None);
+        }
         self.inner.load(id).await
     }
 
     async fn save(&self, id: &str, data: HashMap<String, String>) -> Result<(), SessionStoreError> {
+        if id.starts_with(RESERVED_PREFIX) {
+            return Err(SessionStoreError::backend(
+                "edge session save",
+                "the session id has a reserved prefix",
+            ));
+        }
         let now = now();
         let Some(user) = self.user(&data) else {
             let previous = self.inner.load(id).await?;
@@ -215,21 +423,31 @@ impl<S: SessionStore> SessionStore for EdgeSessionStore<S> {
             .map(|shard| (shard.to_owned(), self.record(user, &data, now)));
         self.inner.save(id, data).await?;
         if let Some((shard, record)) = record {
-            let entry = EdgeEntry::put(session_key(id), record);
-            if let Err(error) = self.publisher.publish(&shard, version(now), [entry]).await {
-                tracing::warn!(
+            match self.publish_record(id, &shard, record, now).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(shard = %shard, "revoked session not published to the edge");
+                }
+                Err(error) => tracing::warn!(
                     shard = %shard,
                     error = %error,
                     "edge session record not published; the edge sends this session to the origin"
-                );
+                ),
             }
         }
         Ok(())
     }
 
     async fn destroy(&self, id: &str) -> Result<(), SessionStoreError> {
+        if id.starts_with(RESERVED_PREFIX) {
+            return Ok(());
+        }
         let previous = self.inner.load(id).await?;
         self.remove_record(id, previous.as_ref(), now()).await?;
-        self.inner.destroy(id).await
+        self.inner.destroy(id).await?;
+        if self.tenant_key.is_some() && previous.is_some() {
+            self.inner.destroy(&shards_key(&digest(id))).await?;
+        }
+        Ok(())
     }
 }

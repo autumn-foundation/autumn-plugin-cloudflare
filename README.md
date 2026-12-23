@@ -315,10 +315,37 @@ fn app() -> Result<autumn_web::app::AppBuilder, autumn_plugin_cloudflare::Publis
   or a save that removes the user. If the tombstone fails, the store keeps
   the session and returns an error, so Autumn answers `503` and the user
   can try again. The origin and the edge do not disagree.
+- A revocation is not a sign-out. "Sign out everywhere else" and a password
+  change in `autumn generate auth` delete tracked rows, so the store sees
+  no destroy. Pass the deleted `token_digest` values to `revoke_digests`.
+  See below.
 - The session layer runs outside tenancy, so the tenant comes from the
   session data. A session with no valid tenant id is not published.
   Without `tenant_key`, records go to the `default` shard of a
   `--shard single` Worker.
+
+To revoke sessions of other devices, call `revoke_digests` in the
+transaction that deletes the rows:
+
+```rust,no_run
+use autumn_plugin_cloudflare::EdgeSessionStore;
+use autumn_web::session::{MemoryStore, SessionStoreError};
+
+/// `deleted` comes from `DELETE ... RETURNING token_digest`.
+async fn revoke(
+    store: &EdgeSessionStore<MemoryStore>,
+    deleted: &[String],
+) -> Result<(), SessionStoreError> {
+    store.revoke_digests(deleted).await // on an error, roll back
+}
+```
+
+It publishes a tombstone for each digest, in each tenant's shard that has the
+record. The store does not publish that session again, also when the revoked
+device still saves it at the origin. A record from before this version has no
+shard in the list until its next save. Until then only `ttl` limits it.
+With `autumn-web` 0.12 the app must make this call itself. The generated auth
+code of the next `autumn-web` release calls the session store.
 
 ## Example
 
