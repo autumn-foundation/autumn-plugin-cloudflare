@@ -42,6 +42,11 @@ publishes through `EdgePublisher`.
 - **Version.** Unix milliseconds. A later write wins. Two origin hosts
   whose clocks differ by more than the time between a sign-in and a
   sign-out could order them wrong. `expires_at` limits the damage.
+- **Revocation.** Session tracking from `autumn generate auth` revokes a
+  session with a delete of its tracked row. The store sees no save and no
+  destroy, and the row has only the SHA-256 of the id. That digest is also the
+  record key, so `revoke_digests` takes digests and publishes tombstones
+  (autumn issue #3970). See "Amendment 1".
 - **Expiry.** `expires_at` is the save time plus `ttl` (default 24 hours,
   the default `session.max_age_secs`). A save refreshes it.
 
@@ -51,7 +56,35 @@ publishes through `EdgePublisher`.
   builds the inner store itself.
 - A save of an anonymous session reads the inner store once more, to know
   whether a tombstone is due. A save of a signed-in session publishes once.
-- A session whose tenant changes leaves its old record until `expires_at`.
+- With a tenant key, a save of a signed-in session also writes the shard
+  list, and reads it and the revocation mark.
+
+## Amendment 1 (2026-12-23): Revocation by Digest
+
+`revoke_digests` has a digest and no session data, so it cannot read the
+tenant. The sessions of one user can be in different tenants. So the store
+keeps two small records in the inner store:
+
+- `autumn-edge-shards:<digest>`: each shard that got the record. A save
+  writes it before the publish. A sign-out also uses it, so a session that
+  changed its tenant leaves no old record.
+- `autumn-edge-revoked:<digest>`: the session is revoked. The origin keeps
+  the session record until `require_tracked_session` destroys it. A save on
+  a route without that check would else publish the record again.
+
+A save takes its version, writes the shard list, reads the mark, then
+publishes. A revocation writes the mark, reads the shard list, then takes a
+version one higher than the clock. So a concurrent save sees the mark, or
+the tombstone covers its shard with a higher version. This holds on one
+clock. Clock differences between hosts have the same limit as in "Version".
+
+A failed tombstone returns an error, and the caller rolls its transaction
+back. The mark stays. The edge then sends that session to the origin after
+its record expires. That is safe. The call stops after 10 seconds, because
+the caller holds a transaction open.
+
+A session id that starts with `autumn-edge-` is refused, so a client cannot
+read or remove these records.
 
 ## Alternatives
 
