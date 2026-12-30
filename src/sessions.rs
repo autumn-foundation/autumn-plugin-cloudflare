@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use autumn_web::session::{SessionStore, SessionStoreError};
+use autumn_web::auth::TokenDigest;
+use autumn_web::session::{SessionId, SessionStore, SessionStoreError};
 
 use crate::publish::{EdgeEntry, EdgePublisher, PUBLISH_MAX_ENTRIES, valid_shard};
 
@@ -28,13 +29,13 @@ const RESERVED_PREFIX: &str = "autumn-edge-";
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The inner-store key of the shards that hold the record of a session.
-fn shards_key(digest: &str) -> String {
-    format!("{RESERVED_PREFIX}shards:{digest}")
+fn shards_key(digest: &str) -> SessionId {
+    SessionId::new(format!("{RESERVED_PREFIX}shards:{digest}"))
 }
 
 /// The inner-store key that marks a session as revoked.
-fn revoked_key(digest: &str) -> String {
-    format!("{RESERVED_PREFIX}revoked:{digest}")
+fn revoked_key(digest: &str) -> SessionId {
+    SessionId::new(format!("{RESERVED_PREFIX}revoked:{digest}"))
 }
 
 fn digest(id: &str) -> String {
@@ -70,8 +71,10 @@ fn digest_key(digest: &str) -> String {
 ///   the origin and the edge agree. Autumn answers that request with 503.
 /// - A rotation destroys the old id, so its record is removed too.
 /// - A revocation by the app, for example "sign out everywhere else",
-///   deletes a row and not the session. The store does not see it. Pass the
-///   digests to [`revoke_digests`](Self::revoke_digests).
+///   deletes a row and not the session. The generated auth code passes the
+///   digests to `autumn_web::session::revoke_digests`, which calls this store.
+///   Other code that deletes tracked rows must call it too, or call
+///   [`revoke_digests`](Self::revoke_digests).
 ///
 /// The session layer runs outside tenancy, so the store reads the tenant
 /// from the session data (`tenancy.session_key`). Without
@@ -397,16 +400,23 @@ fn now() -> Duration {
 }
 
 impl<S: SessionStore> SessionStore for EdgeSessionStore<S> {
-    async fn load(&self, id: &str) -> Result<Option<HashMap<String, String>>, SessionStoreError> {
+    async fn load(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<HashMap<String, String>>, SessionStoreError> {
         // A client must not read or change this store's own keys.
-        if id.starts_with(RESERVED_PREFIX) {
+        if id.as_str().starts_with(RESERVED_PREFIX) {
             return Ok(None);
         }
         self.inner.load(id).await
     }
 
-    async fn save(&self, id: &str, data: HashMap<String, String>) -> Result<(), SessionStoreError> {
-        if id.starts_with(RESERVED_PREFIX) {
+    async fn save(
+        &self,
+        id: &SessionId,
+        data: HashMap<String, String>,
+    ) -> Result<(), SessionStoreError> {
+        if id.as_str().starts_with(RESERVED_PREFIX) {
             return Err(SessionStoreError::backend(
                 "edge session save",
                 "the session id has a reserved prefix",
@@ -415,7 +425,8 @@ impl<S: SessionStore> SessionStore for EdgeSessionStore<S> {
         let now = now();
         let Some(user) = self.user(&data) else {
             let previous = self.inner.load(id).await?;
-            self.remove_record(id, previous.as_ref(), now).await?;
+            self.remove_record(id.as_str(), previous.as_ref(), now)
+                .await?;
             return self.inner.save(id, data).await;
         };
         let record = self
@@ -423,7 +434,7 @@ impl<S: SessionStore> SessionStore for EdgeSessionStore<S> {
             .map(|shard| (shard.to_owned(), self.record(user, &data, now)));
         self.inner.save(id, data).await?;
         if let Some((shard, record)) = record {
-            match self.publish_record(id, &shard, record, now).await {
+            match self.publish_record(id.as_str(), &shard, record, now).await {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::debug!(shard = %shard, "revoked session not published to the edge");
@@ -438,16 +449,28 @@ impl<S: SessionStore> SessionStore for EdgeSessionStore<S> {
         Ok(())
     }
 
-    async fn destroy(&self, id: &str) -> Result<(), SessionStoreError> {
-        if id.starts_with(RESERVED_PREFIX) {
+    async fn destroy(&self, id: &SessionId) -> Result<(), SessionStoreError> {
+        if id.as_str().starts_with(RESERVED_PREFIX) {
             return Ok(());
         }
         let previous = self.inner.load(id).await?;
-        self.remove_record(id, previous.as_ref(), now()).await?;
+        self.remove_record(id.as_str(), previous.as_ref(), now())
+            .await?;
         self.inner.destroy(id).await?;
         if self.tenant_key.is_some() && previous.is_some() {
-            self.inner.destroy(&shards_key(&digest(id))).await?;
+            self.inner
+                .destroy(&shards_key(&digest(id.as_str())))
+                .await?;
         }
         Ok(())
+    }
+
+    /// Autumn calls this when the app revokes tracked sessions. The trait
+    /// default does nothing, so without it a revoked session stays live at the
+    /// edge.
+    async fn revoke_digests(&self, digests: &[TokenDigest]) -> Result<(), SessionStoreError> {
+        let digests: Vec<&str> = digests.iter().map(TokenDigest::expose_secret).collect();
+        // The inherent method, not this one: an inherent method wins.
+        Self::revoke_digests(self, &digests).await
     }
 }

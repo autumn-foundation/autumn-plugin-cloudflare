@@ -86,6 +86,14 @@ the caller holds a transaction open.
 A session id that starts with `autumn-edge-` is refused, so a client cannot
 read or remove these records.
 
+## Amendment 2: Autumn Calls the Store
+
+`autumn-web` after 0.12 has `SessionStore::revoke_digests`. Its generated auth
+code calls `autumn_web::session::revoke_digests` in the transaction that
+deletes the tracked rows. `EdgeSessionStore` implements the trait method with
+the method from Amendment 1, so an app does not call the plugin itself. Auth
+code from an earlier version needs the call added by hand.
+
 ## Alternatives
 
 1. **A hook in `autumn-web`.** It would also run outside tenancy, so it

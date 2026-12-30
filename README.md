@@ -317,15 +317,18 @@ fn app() -> Result<autumn_web::app::AppBuilder, autumn_plugin_cloudflare::Publis
   can try again. The origin and the edge do not disagree.
 - A revocation is not a sign-out. "Sign out everywhere else" and a password
   change in `autumn generate auth` delete tracked rows, so the store sees
-  no destroy. Pass the deleted `token_digest` values to `revoke_digests`.
-  See below.
+  no destroy. Autumn passes the deleted `token_digest` values to
+  `revoke_digests`. See below.
 - The session layer runs outside tenancy, so the tenant comes from the
   session data. A session with no valid tenant id is not published.
   Without `tenant_key`, records go to the `default` shard of a
   `--shard single` Worker.
 
-To revoke sessions of other devices, call `revoke_digests` in the
-transaction that deletes the rows:
+Auth code from `autumn generate auth` revokes the edge records itself. It
+calls `autumn_web::session::revoke_digests`, and Autumn calls this store. Auth
+code generated with `autumn-web` 0.12 or earlier does not make that call. Add
+it as the Autumn authentication guide shows. Code that holds the store can also
+call it directly, in the transaction that deletes the rows:
 
 ```rust,no_run
 use autumn_plugin_cloudflare::EdgeSessionStore;
@@ -344,8 +347,6 @@ It publishes a tombstone for each digest, in each tenant's shard that has the
 record. The store does not publish that session again, also when the revoked
 device still saves it at the origin. A record from before this version has no
 shard in the list until its next save. Until then only `ttl` limits it.
-With `autumn-web` 0.12 the app must make this call itself. The generated auth
-code of the next `autumn-web` release calls the session store.
 
 ## Example
 

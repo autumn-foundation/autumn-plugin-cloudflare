@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use autumn_plugin_cloudflare::{
     EdgePublisher, EdgeSessionStore, PublishSecret, SESSION_KEY_PREFIX, session_key,
 };
-use autumn_web::session::{MemoryStore, SessionStore};
+use autumn_web::auth::TokenDigest;
+use autumn_web::session::{MemoryStore, SessionId, SessionStore, SessionStoreError};
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -134,8 +135,11 @@ async fn a_signed_in_session_publishes_only_its_claims() {
         ("tenant_id", "acme"),
         ("email", "pat@example.com"),
     ]);
-    store.save(SID, session.clone()).await.expect("save");
-    assert_eq!(inner.load(SID).await.expect("load"), Some(session));
+    store
+        .save(&SID.into(), session.clone())
+        .await
+        .expect("save");
+    assert_eq!(inner.load(&SID.into()).await.expect("load"), Some(session));
 
     let seen = fake.seen();
     assert_eq!(seen.len(), 1);
@@ -158,10 +162,10 @@ async fn a_signed_in_session_publishes_only_its_claims() {
 async fn an_anonymous_session_publishes_nothing() {
     let (fake, store, _) = setup().await;
     store
-        .save(SID, data(&[("csrf", "t"), ("tenant_id", "acme")]))
+        .save(&SID.into(), data(&[("csrf", "t"), ("tenant_id", "acme")]))
         .await
         .expect("save");
-    store.destroy(SID).await.expect("destroy");
+    store.destroy(&SID.into()).await.expect("destroy");
     assert_eq!(fake.seen(), Vec::new());
 }
 
@@ -171,14 +175,17 @@ async fn sign_out_publishes_a_tombstone() {
     let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
 
     // Destroy, as `Session::destroy` and a rotation do.
-    store.save(SID, signed_in.clone()).await.expect("save");
-    store.destroy(SID).await.expect("destroy");
-    assert_eq!(inner.load(SID).await.expect("load"), None);
+    store
+        .save(&SID.into(), signed_in.clone())
+        .await
+        .expect("save");
+    store.destroy(&SID.into()).await.expect("destroy");
+    assert_eq!(inner.load(&SID.into()).await.expect("load"), None);
 
     // The user key removed from a kept session.
-    store.save("s2", signed_in).await.expect("save");
+    store.save(&"s2".into(), signed_in).await.expect("save");
     store
-        .save("s2", data(&[("tenant_id", "acme")]))
+        .save(&"s2".into(), data(&[("tenant_id", "acme")]))
         .await
         .expect("save");
 
@@ -194,21 +201,27 @@ async fn sign_out_publishes_a_tombstone() {
 async fn a_failed_tombstone_keeps_the_session() {
     let (fake, store, inner) = setup().await;
     let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
-    store.save(SID, signed_in.clone()).await.expect("save");
+    store
+        .save(&SID.into(), signed_in.clone())
+        .await
+        .expect("save");
     fake.down.store(true, Ordering::SeqCst);
 
-    assert!(store.destroy(SID).await.is_err());
+    assert!(store.destroy(&SID.into()).await.is_err());
     assert_eq!(
-        inner.load(SID).await.expect("load"),
+        inner.load(&SID.into()).await.expect("load"),
         Some(signed_in.clone())
     );
     assert!(
         store
-            .save(SID, data(&[("tenant_id", "acme")]))
+            .save(&SID.into(), data(&[("tenant_id", "acme")]))
             .await
             .is_err()
     );
-    assert_eq!(inner.load(SID).await.expect("load"), Some(signed_in));
+    assert_eq!(
+        inner.load(&SID.into()).await.expect("load"),
+        Some(signed_in)
+    );
 }
 
 #[tokio::test]
@@ -216,8 +229,14 @@ async fn a_failed_record_publish_still_signs_in() {
     let (fake, store, inner) = setup().await;
     fake.down.store(true, Ordering::SeqCst);
     let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
-    store.save(SID, signed_in.clone()).await.expect("save");
-    assert_eq!(inner.load(SID).await.expect("load"), Some(signed_in));
+    store
+        .save(&SID.into(), signed_in.clone())
+        .await
+        .expect("save");
+    assert_eq!(
+        inner.load(&SID.into()).await.expect("load"),
+        Some(signed_in)
+    );
     assert_eq!(fake.seen(), Vec::new());
 }
 
@@ -229,9 +248,9 @@ async fn a_session_without_a_valid_tenant_is_not_published() {
         if let Some(tenant) = tenant {
             session.insert("tenant_id".to_owned(), tenant.to_owned());
         }
-        store.save(SID, session).await.expect("save");
+        store.save(&SID.into(), session).await.expect("save");
     }
-    store.destroy(SID).await.expect("destroy");
+    store.destroy(&SID.into()).await.expect("destroy");
     assert_eq!(fake.seen(), Vec::new());
 }
 
@@ -240,7 +259,7 @@ async fn without_a_tenant_key_the_shard_is_default() {
     let (fake, publisher) = fake_publisher().await;
     let single = EdgeSessionStore::new(MemoryStore::new(), publisher);
     single
-        .save(SID, data(&[("user_id", "u")]))
+        .save(&SID.into(), data(&[("user_id", "u")]))
         .await
         .expect("save");
     let seen = fake.seen();
@@ -278,7 +297,7 @@ async fn a_revocation_removes_each_record_from_its_own_shard() {
     let (fake, store, _) = setup().await;
     for (id, tenant) in [("s1", "acme"), ("s2", "beta"), ("s3", "acme")] {
         store
-            .save(id, data(&[("user_id", "u"), ("tenant_id", tenant)]))
+            .save(&id.into(), data(&[("user_id", "u"), ("tenant_id", tenant)]))
             .await
             .expect("save");
     }
@@ -306,15 +325,24 @@ async fn a_revocation_removes_each_record_from_its_own_shard() {
 async fn a_revoked_session_is_not_published_again() {
     let (fake, store, inner) = setup().await;
     let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
-    store.save(SID, signed_in.clone()).await.expect("save");
+    store
+        .save(&SID.into(), signed_in.clone())
+        .await
+        .expect("save");
     store.revoke_digests(&[digest(SID)]).await.expect("revoke");
     assert_eq!(fake.seen().len(), 2);
 
-    store.save(SID, signed_in.clone()).await.expect("save");
-    store.save(SID, signed_in.clone()).await.expect("save");
+    store
+        .save(&SID.into(), signed_in.clone())
+        .await
+        .expect("save");
+    store
+        .save(&SID.into(), signed_in.clone())
+        .await
+        .expect("save");
     assert_eq!(fake.seen().len(), 2, "no record after the tombstone");
     assert_eq!(
-        inner.load(SID).await.expect("load"),
+        inner.load(&SID.into()).await.expect("load"),
         Some(signed_in),
         "the origin still decides about its own session"
     );
@@ -325,7 +353,10 @@ async fn a_revocation_covers_a_session_that_changed_tenant() {
     let (fake, store, _) = setup().await;
     for tenant in ["acme", "beta"] {
         store
-            .save(SID, data(&[("user_id", "u"), ("tenant_id", tenant)]))
+            .save(
+                &SID.into(),
+                data(&[("user_id", "u"), ("tenant_id", tenant)]),
+            )
             .await
             .expect("save");
     }
@@ -339,11 +370,14 @@ async fn sign_out_covers_a_session_that_changed_tenant() {
     let (fake, store, _) = setup().await;
     for tenant in ["acme", "beta"] {
         store
-            .save(SID, data(&[("user_id", "u"), ("tenant_id", tenant)]))
+            .save(
+                &SID.into(),
+                data(&[("user_id", "u"), ("tenant_id", tenant)]),
+            )
             .await
             .expect("save");
     }
-    store.destroy(SID).await.expect("destroy");
+    store.destroy(&SID.into()).await.expect("destroy");
     let shards: Vec<_> = fake.seen()[2..].iter().map(|t| t.0.clone()).collect();
     assert_eq!(shards, ["acme", "beta"]);
 }
@@ -352,7 +386,7 @@ async fn sign_out_covers_a_session_that_changed_tenant() {
 async fn a_failed_revocation_is_an_error_and_can_run_again() {
     let (fake, store, _) = setup().await;
     let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
-    store.save(SID, signed_in).await.expect("save");
+    store.save(&SID.into(), signed_in).await.expect("save");
     fake.down.store(true, Ordering::SeqCst);
     assert!(store.revoke_digests(&[digest(SID)]).await.is_err());
 
@@ -366,7 +400,7 @@ async fn a_revocation_without_a_tenant_key_uses_the_default_shard() {
     let (fake, publisher) = fake_publisher().await;
     let single = EdgeSessionStore::new(MemoryStore::new(), publisher);
     single
-        .save(SID, data(&[("user_id", "u")]))
+        .save(&SID.into(), data(&[("user_id", "u")]))
         .await
         .expect("save");
     single.revoke_digests(&[digest(SID)]).await.expect("revoke");
@@ -405,14 +439,52 @@ async fn a_revocation_refuses_a_text_that_is_not_a_digest() {
 async fn a_client_cannot_reach_the_stores_own_keys() {
     let (fake, store, inner) = setup().await;
     let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
-    store.save(SID, signed_in.clone()).await.expect("save");
+    store
+        .save(&SID.into(), signed_in.clone())
+        .await
+        .expect("save");
     store.revoke_digests(&[digest(SID)]).await.expect("revoke");
 
-    let mark = format!("autumn-edge-revoked:{}", digest(SID));
+    let mark = SessionId::new(format!("autumn-edge-revoked:{}", digest(SID)));
     assert!(inner.load(&mark).await.expect("load").is_some());
     assert_eq!(store.load(&mark).await.expect("load"), None);
     assert!(store.save(&mark, HashMap::new()).await.is_err());
     store.destroy(&mark).await.expect("destroy");
-    store.save(SID, signed_in).await.expect("save");
+    store.save(&SID.into(), signed_in).await.expect("save");
     assert_eq!(fake.seen().len(), 2, "the mark is still there");
+}
+
+/// Calls the trait method, as `autumn_web::session::revoke_digests` does. The
+/// trait default does nothing, so only this path shows a missing override.
+async fn revoke_through_autumn(
+    store: &impl SessionStore,
+    ids: &[&str],
+) -> Result<(), SessionStoreError> {
+    let digests: Vec<TokenDigest> = ids.iter().map(|id| TokenDigest::new(digest(id))).collect();
+    store.revoke_digests(&digests).await
+}
+
+#[tokio::test]
+async fn a_revocation_from_autumn_removes_the_edge_record() {
+    let (fake, store, _) = setup().await;
+    let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
+    store
+        .save(&SID.into(), signed_in.clone())
+        .await
+        .expect("save");
+    revoke_through_autumn(&store, &[SID]).await.expect("revoke");
+    assert_eq!(fake.seen().len(), 2);
+    assert_eq!(fake.seen()[1], ("acme".to_owned(), session_key(SID), None));
+
+    store.save(&SID.into(), signed_in).await.expect("save");
+    assert_eq!(fake.seen().len(), 2, "no record after the tombstone");
+}
+
+#[tokio::test]
+async fn a_failed_revocation_from_autumn_is_an_error() {
+    let (fake, store, _) = setup().await;
+    let signed_in = data(&[("user_id", "u"), ("tenant_id", "acme")]);
+    store.save(&SID.into(), signed_in).await.expect("save");
+    fake.down.store(true, Ordering::SeqCst);
+    assert!(revoke_through_autumn(&store, &[SID]).await.is_err());
 }
